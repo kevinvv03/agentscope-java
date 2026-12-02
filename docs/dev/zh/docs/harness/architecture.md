@@ -10,6 +10,8 @@ en_link: /dev/en/docs/harness/architecture
 
 推荐在应用启动时配置共享 `HarnessAgent.Builder`，每次直接调用前用 `builder.build()` 创建新实例，执行结束后关闭。会话通过稳定身份与同一日志后端延续；具体代码和共享实例的适用方式见[实例生命周期](/dev/zh/docs/building-blocks/agent#实例生命周期)。Durable adapter 工厂为受管调用创建原生 Agent，Runtime 统一管理持久任务调度。
 
+通过 `.taskRepository(...)` 或 `DistributedStore.taskRepository()` 提供的任务仓库由调用方管理生命周期。关闭 Agent 时，只会关闭其内部创建的默认任务仓库。其子代理工具会等待自身正在执行的任务，最多 60 秒，再释放子代理资源；该等待不包含共享仓库中其他 Agent 的任务。共享仓库应在不同请求实例之间保持可用，并由其所有者在不再使用时关闭。
+
 ## 核心工作原理
 
 一次执行会读取当前会话状态，构建模型输入，按需调用工具，再保存结果。工作区、记忆和压缩等能力在这些步骤中生效；业务通过 builder、工具和 middleware 定制行为。

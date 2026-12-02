@@ -10,6 +10,8 @@ zh_link: /dev/zh/docs/harness/architecture
 
 Configure a shared `HarnessAgent.Builder` at startup, build a fresh instance for each direct request, and close it after execution. Stable identity and the same log backend preserve the conversation. See [Instance lifecycle](/dev/en/docs/building-blocks/agent#instance-lifecycle) for code and the shared-instance option. A Durable adapter factory creates native Agents for managed invocations; Runtime owns persistent task scheduling.
 
+A task repository supplied through `.taskRepository(...)` or `DistributedStore.taskRepository()` remains caller-owned. Closing an Agent shuts down only its internally created default task repository. Its subagent tool waits up to 60 seconds for its active executions before closing child resources; unrelated tasks in a shared repository are not included in this wait. Keep a shared repository alive across request instances and shut it down when its owner stops using it.
+
 ## Core working principle
 
 An execution loads the conversation state, builds model input, calls tools as needed and saves its results. Workspace, memory and compaction capabilities take effect during these steps. Applications customize behavior through the builder, tools and middleware.

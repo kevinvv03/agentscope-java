@@ -291,7 +291,19 @@ public class AgentSpawnTool implements AutoCloseable {
         private synchronized void releaseLease() {
             if (inFlight > 0) {
                 inFlight--;
+                notifyAll();
             }
+        }
+
+        private synchronized boolean awaitIdle(long deadlineNanos) throws InterruptedException {
+            while (inFlight != 0) {
+                long remaining = deadlineNanos - System.nanoTime();
+                if (remaining <= 0) {
+                    return false;
+                }
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            }
+            return true;
         }
 
         private synchronized void markClosed() {
@@ -1175,9 +1187,11 @@ public class AgentSpawnTool implements AutoCloseable {
     /**
      * Closes all live child instances owned by this tool. Persisted spawn metadata is deliberately
      * left intact so a later parent invocation can restore persistent sessions.
+     * Waits up to 60 seconds in total for active execution leases before closing child resources.
      */
     @Override
     public void close() {
+        List<ManagedAgent> closing = new ArrayList<>();
         for (Map.Entry<RegistryScope, ScopedRegistry> scoped : registries.entrySet()) {
             ScopedRegistry registry = scoped.getValue();
             for (Map.Entry<String, ManagedAgent> entry : registry.agentsByKey.entrySet()) {
@@ -1187,10 +1201,24 @@ public class AgentSpawnTool implements AutoCloseable {
                         registry.labelToKey.remove(
                                 managed.spawned.label().toLowerCase(Locale.ROOT), entry.getKey());
                     }
-                    closeManagedAgent(managed);
+                    closing.add(managed);
                 }
             }
             registries.remove(scoped.getKey(), registry);
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        for (ManagedAgent managed : closing) {
+            try {
+                if (!managed.awaitIdle(deadline)) {
+                    log.warn(
+                            "Timed out waiting for active subagent {} to finish",
+                            managed.spawned.key());
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                closeManagedAgent(managed);
+            }
         }
     }
 

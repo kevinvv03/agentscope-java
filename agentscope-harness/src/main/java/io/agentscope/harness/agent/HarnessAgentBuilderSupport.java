@@ -56,6 +56,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -826,9 +827,10 @@ final class HarnessAgentBuilderSupport {
             HarnessAgent.Builder b,
             WorkspaceManager wsManager,
             Path workspace,
-            SandboxBackedFilesystem sandboxFs) {
+            SandboxBackedFilesystem sandboxFs,
+            Consumer<TaskRepository> registerOwnedRepository) {
         List<SubagentEntry> entries = buildSubagentEntries(b, workspace, sandboxFs);
-        TaskRepository repo = resolveTaskRepository(b, wsManager);
+        TaskRepository repo = resolveTaskRepository(b, wsManager, registerOwnedRepository);
 
         if (b.externalSubagentTool != null) {
             return new SubagentsMiddleware(entries, b.externalSubagentTool, repo);
@@ -844,9 +846,10 @@ final class HarnessAgentBuilderSupport {
             HarnessAgent.Builder b,
             WorkspaceManager wsManager,
             Path workspace,
-            SandboxBackedFilesystem sandboxFs) {
+            SandboxBackedFilesystem sandboxFs,
+            Consumer<TaskRepository> registerOwnedRepository) {
         List<SubagentEntry> staticEntries = buildStaticSubagentEntries(b, workspace, sandboxFs);
-        TaskRepository repo = resolveTaskRepository(b, wsManager);
+        TaskRepository repo = resolveTaskRepository(b, wsManager, registerOwnedRepository);
 
         AbstractFilesystem fs = wsManager.getFilesystem();
         Function<SubagentDeclaration, SubagentFactory> factoryFn =
@@ -857,7 +860,9 @@ final class HarnessAgentBuilderSupport {
     }
 
     private static TaskRepository resolveTaskRepository(
-            HarnessAgent.Builder b, WorkspaceManager wsManager) {
+            HarnessAgent.Builder b,
+            WorkspaceManager wsManager,
+            Consumer<TaskRepository> registerOwnedRepository) {
         if (b.taskRepository != null) {
             return b.taskRepository;
         }
@@ -876,7 +881,10 @@ final class HarnessAgentBuilderSupport {
                 b.agentId != null && !b.agentId.isBlank()
                         ? b.agentId
                         : (b.name != null && !b.name.isBlank() ? b.name : "ReActAgent");
-        return new WorkspaceTaskRepository(wsManager, taskAgentId, resolvePeriodicGate(b));
+        TaskRepository repository =
+                new WorkspaceTaskRepository(wsManager, taskAgentId, resolvePeriodicGate(b));
+        registerOwnedRepository.accept(repository);
+        return repository;
     }
 
     /**

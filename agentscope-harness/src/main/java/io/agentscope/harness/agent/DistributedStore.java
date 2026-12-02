@@ -143,6 +143,9 @@ public interface DistributedStore {
      * {@code /api/v1/dp/tasks/*}). The default returns {@code null}, which signals HarnessAgent to
      * fall back to a workspace-backed {@code WorkspaceTaskRepository}.
      *
+     * <p>The store retains lifecycle responsibility for a supplied repository. Closing a
+     * {@link HarnessAgent} does not shut it down.
+     *
      * @return a task repository, or {@code null} to use the workspace default
      */
     default TaskRepository taskRepository() {
