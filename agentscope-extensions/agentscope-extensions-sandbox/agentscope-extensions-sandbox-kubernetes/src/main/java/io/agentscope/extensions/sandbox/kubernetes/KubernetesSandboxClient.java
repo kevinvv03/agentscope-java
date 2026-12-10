@@ -63,7 +63,7 @@ public class KubernetesSandboxClient
     }
 
     /**
-     * @param defaultOptions template options merged into each {@link #create} call
+     * @param defaultOptions template options merged into create and resume calls
      * @param objectMapper optional mapper; when null a default mapper is created with harness and
      *     Kubernetes Jackson modules
      */
@@ -116,6 +116,7 @@ public class KubernetesSandboxClient
                 state.getWarmPoolName(),
                 claimName);
 
+        KubernetesSandbox sandbox = null;
         try {
             SandboxClient sdkClient = buildSdkClient(merged);
             io.agentscope.extensions.sandbox.kubernetes.client.Sandbox sdkSandbox =
@@ -128,18 +129,17 @@ public class KubernetesSandboxClient
                                             merged.getSandboxReadyTimeoutSeconds())
                                     .shutdownAfterSeconds(merged.getShutdownAfterSeconds())
                                     .build());
-            state.setSandboxName(sdkSandbox.sandboxId());
-            String podIp = sdkSandbox.getPodIp();
-            if (podIp != null) {
-                state.setPodIP(podIp);
-            }
-            try {
-                state.setPodName(sdkSandbox.getPodName());
-            } catch (Exception e) {
-                log.debug("[sandbox-k8s] Could not resolve pod name: {}", e.getMessage());
-            }
-            return new KubernetesSandbox(state, sdkSandbox);
+            sandbox = new KubernetesSandbox(state, sdkClient, sdkSandbox, true);
+            sandbox.refreshSandboxCoordinates();
+            return sandbox;
         } catch (Exception e) {
+            if (sandbox != null) {
+                try {
+                    sandbox.cleanupAfterStartFailure();
+                } catch (Exception cleanup) {
+                    e.addSuppressed(cleanup);
+                }
+            }
             throw new SandboxException.SandboxRuntimeException(
                     SandboxErrorCode.WORKSPACE_START_ERROR,
                     "Failed to create agent-sandbox client: " + e.getMessage(),
@@ -149,16 +149,29 @@ public class KubernetesSandboxClient
 
     @Override
     public Sandbox resume(SandboxState state) {
+        return resume(state, null);
+    }
+
+    @Override
+    public Sandbox resume(SandboxState state, KubernetesSandboxClientOptions options) {
         if (!(state instanceof KubernetesSandboxState k8s)) {
             throw new IllegalArgumentException(
                     "Expected KubernetesSandboxState but got: " + state.getClass().getName());
         }
-        KubernetesSandboxClientOptions merged = merge(null);
+        KubernetesSandboxClientOptions merged = merge(options);
+        if (k8s.getClaimName() == null || k8s.getClaimName().isBlank()) {
+            if (k8s.isClaimOwned()) {
+                throw new SandboxException.SandboxNotAllocatedException(
+                        "Owned Kubernetes sandbox has no allocated claim");
+            }
+            throw new SandboxException.SandboxConfigurationException(
+                    "Kubernetes sandbox claim name is required for resume");
+        }
         try {
             SandboxClient sdkClient = buildSdkClient(merged);
             io.agentscope.extensions.sandbox.kubernetes.client.Sandbox sdkSandbox =
                     sdkClient.getSandbox(k8s.getClaimName(), k8s.getNamespace());
-            return new KubernetesSandbox(k8s, sdkSandbox);
+            return new KubernetesSandbox(k8s, sdkClient, sdkSandbox, false);
         } catch (Exception e) {
             throw new SandboxException.SandboxRuntimeException(
                     SandboxErrorCode.WORKSPACE_START_ERROR,
@@ -169,7 +182,24 @@ public class KubernetesSandboxClient
 
     @Override
     public void delete(Sandbox sandbox) {
-        // shutdown performs deletion for owned claims
+        if (!(sandbox instanceof KubernetesSandbox)) {
+            throw new IllegalArgumentException("Expected a KubernetesSandbox");
+        }
+        try {
+            // Explicit deletion must not persist a final workspace snapshot.
+            sandbox.shutdown();
+        } catch (Exception e) {
+            throw new SandboxException.SandboxRuntimeException(
+                    SandboxErrorCode.WORKSPACE_STOP_ERROR,
+                    "Failed to delete Kubernetes sandbox",
+                    e);
+        }
+    }
+
+    /** Kubernetes supports reusing live claims between SDK-managed calls. */
+    @Override
+    public boolean supportsRetention() {
+        return true;
     }
 
     @Override

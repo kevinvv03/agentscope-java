@@ -101,7 +101,7 @@ class SandboxManagerIsolationTest {
     void priority3_stateStoreHit_resumesSession() throws Exception {
         when(stateStore.load(any())).thenReturn(Optional.of(STATE_JSON));
         when(client.deserializeState(STATE_JSON, null)).thenReturn(resumedState);
-        when(client.resume(resumedState)).thenReturn(resumedSandbox);
+        when(client.resume(resumedState, null)).thenReturn(resumedSandbox);
 
         RuntimeContext rtx = RuntimeContext.builder().sessionId("sess-1").build();
         SandboxContext sCtx =
@@ -155,7 +155,7 @@ class SandboxManagerIsolationTest {
     void userScope_withUserId_loadsFromStore() throws Exception {
         when(stateStore.load(any())).thenReturn(Optional.of(STATE_JSON));
         when(client.deserializeState(STATE_JSON, null)).thenReturn(resumedState);
-        when(client.resume(resumedState)).thenReturn(resumedSandbox);
+        when(client.resume(resumedState, null)).thenReturn(resumedSandbox);
 
         RuntimeContext rtx = RuntimeContext.builder().userId("user-42").build();
         SandboxContext sCtx = SandboxContext.builder().isolationScope(IsolationScope.USER).build();
@@ -169,7 +169,7 @@ class SandboxManagerIsolationTest {
     void priority3_stateStoreHit_passesSnapshotSpecToDeserialize() throws Exception {
         when(stateStore.load(any())).thenReturn(Optional.of(STATE_JSON));
         when(client.deserializeState(STATE_JSON, snapshotSpec)).thenReturn(resumedState);
-        when(client.resume(resumedState)).thenReturn(resumedSandbox);
+        when(client.resume(resumedState, null)).thenReturn(resumedSandbox);
 
         RuntimeContext rtx = RuntimeContext.builder().sessionId("sess-1").build();
         SandboxContext sCtx =
@@ -221,7 +221,7 @@ class SandboxManagerIsolationTest {
     private SandboxAcquireResult acquireAfterFailedResume() throws Exception {
         when(stateStore.load(any())).thenReturn(Optional.of(STATE_JSON));
         when(client.deserializeState(STATE_JSON, snapshotSpec)).thenReturn(resumedState);
-        when(client.resume(resumedState)).thenThrow(new RuntimeException("claim gone"));
+        when(client.resume(resumedState, null)).thenThrow(new RuntimeException("claim gone"));
         when(client.create(any(), any(), any())).thenReturn(freshSandbox);
 
         RuntimeContext rtx = RuntimeContext.builder().sessionId("sess-1").build();

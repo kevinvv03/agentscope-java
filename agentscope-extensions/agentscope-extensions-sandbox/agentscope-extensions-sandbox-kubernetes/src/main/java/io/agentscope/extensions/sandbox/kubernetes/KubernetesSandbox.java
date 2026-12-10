@@ -17,6 +17,7 @@ package io.agentscope.extensions.sandbox.kubernetes;
 
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.extensions.sandbox.kubernetes.client.Sandbox;
+import io.agentscope.extensions.sandbox.kubernetes.client.SandboxClient;
 import io.agentscope.extensions.sandbox.kubernetes.client.exceptions.SandboxRequestException;
 import io.agentscope.extensions.sandbox.kubernetes.client.model.ExecutionResult;
 import io.agentscope.harness.agent.sandbox.AbstractBaseSandbox;
@@ -54,36 +55,123 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
     private static final String TMP_DIR_REL = ".agentscope-tmp";
 
     private final KubernetesSandboxState k8sState;
-    private final Sandbox sdkSandbox;
+    private final SandboxClient sdkClient;
+    private Sandbox sdkSandbox;
+    private String claimCreatedDuringStart;
+    private boolean prepareAttempted;
 
     public KubernetesSandbox(KubernetesSandboxState state, Sandbox sdkSandbox) {
+        this(state, null, sdkSandbox, false);
+    }
+
+    KubernetesSandbox(
+            KubernetesSandboxState state,
+            SandboxClient sdkClient,
+            Sandbox sdkSandbox,
+            boolean claimCreatedForInitialStart) {
         super(state);
         this.k8sState = state;
+        this.sdkClient = sdkClient;
         this.sdkSandbox = sdkSandbox;
+        this.claimCreatedDuringStart = claimCreatedForInitialStart ? state.getClaimName() : null;
+    }
+
+    @Override
+    protected void doPrepareSandbox() throws Exception {
+        if (prepareAttempted) {
+            claimCreatedDuringStart = null;
+        }
+        prepareAttempted = true;
+        if (sdkClient != null && !sdkSandbox.isActive()) {
+            sdkSandbox = sdkClient.getSandbox(k8sState.getClaimName(), k8sState.getNamespace());
+            refreshSandboxCoordinates();
+        }
+    }
+
+    void refreshSandboxCoordinates() {
+        k8sState.setSandboxName(sdkSandbox.sandboxId());
+        k8sState.setPodIP(sdkSandbox.getPodIp());
+        try {
+            k8sState.setPodName(sdkSandbox.getPodName());
+        } catch (Exception e) {
+            log.debug("[sandbox-k8s] Could not resolve pod name: {}", e.getMessage());
+        }
+    }
+
+    @Override
+    public void stop() throws Exception {
+        try {
+            super.stop();
+        } catch (Exception e) {
+            try {
+                sdkSandbox.closeConnection();
+            } catch (Exception closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
+            throw e;
+        }
+    }
+
+    @Override
+    public boolean isRunning() {
+        return super.isRunning() && sdkSandbox.isActive();
+    }
+
+    /** Closes this call's local transport while preserving the retained remote claim. */
+    @Override
+    public void onRetained() {
+        sdkSandbox.closeConnection();
+    }
+
+    /** Deletes only a claim returned by the create call associated with the first start. */
+    @Override
+    public void cleanupAfterStartFailure() throws Exception {
+        sdkSandbox.closeConnection();
+        String createdClaim = claimCreatedDuringStart;
+        if (k8sState.isClaimOwned() && createdClaim != null) {
+            terminateClaim(createdClaim);
+            clearDeletedClaim(createdClaim);
+        }
     }
 
     @Override
     public void shutdown() throws Exception {
+        sdkSandbox.closeConnection();
         if (!k8sState.isClaimOwned()) {
             log.debug(
                     "[sandbox-k8s] Claim {} not owned, closing connection only",
                     k8sState.getClaimName());
-            sdkSandbox.closeConnection();
             return;
         }
-        try {
-            sdkSandbox.terminate();
-            log.debug(
-                    "[sandbox-k8s] Terminated claim {} in {}",
-                    k8sState.getClaimName(),
-                    k8sState.getNamespace());
-        } catch (Exception e) {
-            log.warn(
-                    "[sandbox-k8s] Failed to terminate claim {} in {}: {}",
-                    k8sState.getClaimName(),
-                    k8sState.getNamespace(),
-                    e.getMessage());
+        String claimName = k8sState.getClaimName();
+        if (claimName == null || claimName.isBlank()) {
+            return;
         }
+        terminateClaim(claimName);
+        clearDeletedClaim(claimName);
+    }
+
+    private void terminateClaim(String claimName) {
+        sdkSandbox.terminate();
+        log.debug("[sandbox-k8s] Terminated claim {} in {}", claimName, k8sState.getNamespace());
+    }
+
+    private void clearDeletedClaim(String claimName) {
+        if (claimName.equals(k8sState.getClaimName())) {
+            k8sState.setClaimName(null);
+            k8sState.setSandboxName(null);
+            k8sState.setPodName(null);
+            k8sState.setPodIP(null);
+            markWorkspaceUnready();
+        }
+        if (claimName.equals(claimCreatedDuringStart)) {
+            claimCreatedDuringStart = null;
+        }
+    }
+
+    private void markWorkspaceUnready() {
+        k8sState.setWorkspaceRootReady(false);
+        k8sState.setWorkspaceProjectionHash(null);
     }
 
     @Override
@@ -266,6 +354,11 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
         return k8sState.getWorkspaceRoot();
     }
 
+    @Override
+    protected boolean isSandboxAllocationCreatedDuringStart() {
+        return claimCreatedDuringStart != null;
+    }
+
     /**
      * Returns the underlying SDK sandbox handle.
      *
@@ -396,3 +489,4 @@ public class KubernetesSandbox extends AbstractBaseSandbox implements SandboxFil
         return "'" + s.replace("'", "'\"'\"'") + "'";
     }
 }
+
