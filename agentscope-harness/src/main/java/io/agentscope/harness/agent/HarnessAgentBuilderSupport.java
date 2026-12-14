@@ -826,9 +826,9 @@ final class HarnessAgentBuilderSupport {
             HarnessAgent.Builder b,
             WorkspaceManager wsManager,
             Path workspace,
-            SandboxBackedFilesystem sandboxFs) {
+            SandboxBackedFilesystem sandboxFs,
+            TaskRepository repo) {
         List<SubagentEntry> entries = buildSubagentEntries(b, workspace, sandboxFs);
-        TaskRepository repo = resolveTaskRepository(b, wsManager);
 
         if (b.externalSubagentTool != null) {
             return new SubagentsMiddleware(entries, b.externalSubagentTool, repo);
@@ -844,9 +844,9 @@ final class HarnessAgentBuilderSupport {
             HarnessAgent.Builder b,
             WorkspaceManager wsManager,
             Path workspace,
-            SandboxBackedFilesystem sandboxFs) {
+            SandboxBackedFilesystem sandboxFs,
+            TaskRepository repo) {
         List<SubagentEntry> staticEntries = buildStaticSubagentEntries(b, workspace, sandboxFs);
-        TaskRepository repo = resolveTaskRepository(b, wsManager);
 
         AbstractFilesystem fs = wsManager.getFilesystem();
         Function<SubagentDeclaration, SubagentFactory> factoryFn =
@@ -856,15 +856,17 @@ final class HarnessAgentBuilderSupport {
                 staticEntries, fs, workspace, factoryFn, manager, b.externalSubagentTool, repo);
     }
 
-    private static TaskRepository resolveTaskRepository(
+    record TaskRepositoryBinding(TaskRepository repository, boolean owned) {}
+
+    static TaskRepositoryBinding resolveTaskRepository(
             HarnessAgent.Builder b, WorkspaceManager wsManager) {
         if (b.taskRepository != null) {
-            return b.taskRepository;
+            return new TaskRepositoryBinding(b.taskRepository, false);
         }
         if (b.distributedStore != null) {
             TaskRepository distributed = b.distributedStore.taskRepository();
             if (distributed != null) {
-                return distributed;
+                return new TaskRepositoryBinding(distributed, false);
             }
         }
         Objects.requireNonNull(
@@ -876,7 +878,8 @@ final class HarnessAgentBuilderSupport {
                 b.agentId != null && !b.agentId.isBlank()
                         ? b.agentId
                         : (b.name != null && !b.name.isBlank() ? b.name : "ReActAgent");
-        return new WorkspaceTaskRepository(wsManager, taskAgentId, resolvePeriodicGate(b));
+        return new TaskRepositoryBinding(
+                new WorkspaceTaskRepository(wsManager, taskAgentId, resolvePeriodicGate(b)), true);
     }
 
     /**

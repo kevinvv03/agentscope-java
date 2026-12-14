@@ -73,6 +73,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -254,6 +255,7 @@ public class AgentSpawnTool implements AutoCloseable {
 
         private final SpawnedAgent spawned;
         private boolean releasing;
+        private boolean closed;
         private int inFlight;
 
         private ManagedAgent(SpawnedAgent spawned) {
@@ -291,11 +293,24 @@ public class AgentSpawnTool implements AutoCloseable {
         private synchronized void releaseLease() {
             if (inFlight > 0) {
                 inFlight--;
+                notifyAll();
             }
+        }
+
+        private synchronized boolean awaitIdle(long deadline) throws InterruptedException {
+            while (inFlight != 0) {
+                long remaining = deadline - System.nanoTime();
+                if (remaining <= 0) {
+                    return false;
+                }
+                TimeUnit.NANOSECONDS.timedWait(this, remaining);
+            }
+            return true;
         }
 
         private synchronized void markClosed() {
             releasing = true;
+            closed = true;
         }
 
         private synchronized boolean isReleasing() {
@@ -313,6 +328,8 @@ public class AgentSpawnTool implements AutoCloseable {
         private final ManagedAgent owner;
         private final Runnable onTerminal;
         private final AtomicBoolean closed = new AtomicBoolean();
+        private boolean executing;
+        private boolean terminalCleanupPending;
 
         private Lease(ManagedAgent owner, Runnable onTerminal) {
             this.owner = owner;
@@ -321,9 +338,58 @@ public class AgentSpawnTool implements AutoCloseable {
 
         @Override
         public void close() {
-            if (closed.compareAndSet(false, true)) {
-                owner.releaseLease();
-                if (onTerminal != null) {
+            boolean released;
+            synchronized (owner) {
+                released = releaseLocked();
+            }
+            if (released && onTerminal != null) {
+                onTerminal.run();
+            }
+        }
+
+        private boolean releaseLocked() {
+            // Cancelling a task future does not stop its running supplier.
+            if (executing || !closed.compareAndSet(false, true)) {
+                return false;
+            }
+            owner.releaseLease();
+            return true;
+        }
+
+        private boolean startExecution() {
+            synchronized (owner) {
+                if (closed.get() || owner.closed) {
+                    return false;
+                }
+                executing = true;
+                return true;
+            }
+        }
+
+        /** Releases the call before its end event without closing the child before its result. */
+        private void prepareTerminalEvent() {
+            synchronized (owner) {
+                executing = false;
+                terminalCleanupPending = releaseLocked() || terminalCleanupPending;
+            }
+        }
+
+        private void finishExecution() {
+            finishExecution(() -> {});
+        }
+
+        private void finishExecution(Runnable publishResult) {
+            boolean released;
+            synchronized (owner) {
+                executing = false;
+                released = releaseLocked() || terminalCleanupPending;
+                terminalCleanupPending = false;
+            }
+            try {
+                // A result consumer may close the parent; it must not wait for this call.
+                publishResult.run();
+            } finally {
+                if (released && onTerminal != null) {
                     onTerminal.run();
                 }
             }
@@ -350,6 +416,7 @@ public class AgentSpawnTool implements AutoCloseable {
 
     private final ConcurrentHashMap<RegistryScope, ScopedRegistry> registries =
             new ConcurrentHashMap<>();
+    private volatile boolean closed;
 
     /**
      * Creates an {@code AgentSpawnTool} that derives the active user-id from each tool call's
@@ -516,6 +583,9 @@ public class AgentSpawnTool implements AutoCloseable {
                                     + " persistSession, or expose_to_user."));
         }
         ScopedRegistry registry = registryFor(runtimeContext);
+        if (registry == null) {
+            return Mono.just(ToolResultBlock.error("Agent spawn tool is closed."));
+        }
         try {
 
             String key;
@@ -649,9 +719,11 @@ public class AgentSpawnTool implements AutoCloseable {
                 }
 
                 ManagedAgent winner;
+                boolean rejected;
                 synchronized (registry) {
+                    rejected = closed;
                     winner = registry.agentsByKey.get(key);
-                    if (winner == null) {
+                    if (!rejected && winner == null) {
                         persistSpawnEntry(
                                 parentState,
                                 key,
@@ -662,6 +734,10 @@ public class AgentSpawnTool implements AutoCloseable {
                                 reusable);
                         registry.agentsByKey.put(key, managed);
                     }
+                }
+                if (rejected) {
+                    closeManagedAgent(managed);
+                    return Mono.just(ToolResultBlock.error("Agent spawn tool is closed."));
                 }
                 if (winner != null) {
                     closeManagedAgent(managed);
@@ -1117,6 +1193,9 @@ public class AgentSpawnTool implements AutoCloseable {
 
     private ScopedRegistry registryFor(RuntimeContext runtimeContext) {
         synchronized (registries) {
+            if (closed) {
+                return null;
+            }
             ScopedRegistry registry =
                     registries.computeIfAbsent(
                             RegistryScope.from(runtimeContext), ignored -> new ScopedRegistry());
@@ -1170,12 +1249,9 @@ public class AgentSpawnTool implements AutoCloseable {
     }
 
     private void closeManagedAgent(ManagedAgent managed) {
-        try {
-            revokeGatewayExposure(managed.spawned.sessionId());
-            closeAgent(managed.spawned.agent());
-        } finally {
-            managed.markClosed();
-        }
+        managed.markClosed();
+        revokeGatewayExposure(managed.spawned.sessionId());
+        closeAgent(managed.spawned.agent());
     }
 
     /** Closes a one-shot subagent after its execution lease reaches a terminal state. */
@@ -1184,10 +1260,11 @@ public class AgentSpawnTool implements AutoCloseable {
         if (managed.spawned.reusable()) {
             return;
         }
+        // Terminal metadata must be removed even when parent close owns physical cleanup.
+        removePersistedSpawnEntry(parentState, managed.spawned.key());
         ScopedRegistry registry = registries.get(RegistryScope.from(runtimeContext));
         if (registry == null) {
             if (managed.beginRelease()) {
-                removePersistedSpawnEntry(parentState, managed.spawned.key());
                 closeManagedAgent(managed);
             }
             return;
@@ -1202,7 +1279,6 @@ public class AgentSpawnTool implements AutoCloseable {
                 registry.labelToKey.remove(
                         managed.spawned.label().toLowerCase(Locale.ROOT), managed.spawned.key());
             }
-            removePersistedSpawnEntry(parentState, managed.spawned.key());
         }
         closeManagedAgent(managed);
         removeRegistryIfEmpty(runtimeContext, registry);
@@ -1235,24 +1311,44 @@ public class AgentSpawnTool implements AutoCloseable {
     }
 
     /**
-     * Closes all live child instances owned by this tool. Persisted spawn metadata is deliberately
-     * left intact so a later parent invocation can restore persistent sessions.
+     * Stops accepting work and waits up to 60 seconds for this tool's accepted calls before
+     * closing its live children. Persisted spawn metadata is left intact for session restoration.
      */
     @Override
     public void close() {
-        for (Map.Entry<RegistryScope, ScopedRegistry> scoped : registries.entrySet()) {
+        List<Map.Entry<RegistryScope, ScopedRegistry>> scopes;
+        synchronized (registries) {
+            if (closed) {
+                return;
+            }
+            closed = true;
+            scopes = new ArrayList<>(registries.entrySet());
+        }
+        List<ManagedAgent> children = new ArrayList<>();
+        for (Map.Entry<RegistryScope, ScopedRegistry> scoped : scopes) {
             ScopedRegistry registry = scoped.getValue();
-            for (Map.Entry<String, ManagedAgent> entry : registry.agentsByKey.entrySet()) {
-                ManagedAgent managed = entry.getValue();
-                if (managed.beginClose() && registry.agentsByKey.remove(entry.getKey(), managed)) {
-                    if (managed.spawned.label() != null) {
-                        registry.labelToKey.remove(
-                                managed.spawned.label().toLowerCase(Locale.ROOT), entry.getKey());
+            synchronized (registry) {
+                for (ManagedAgent managed : registry.agentsByKey.values()) {
+                    if (managed.beginClose()) {
+                        children.add(managed);
                     }
-                    closeManagedAgent(managed);
                 }
+                registry.agentsByKey.clear();
+                registry.labelToKey.clear();
             }
             registries.remove(scoped.getKey(), registry);
+        }
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+        for (ManagedAgent managed : children) {
+            try {
+                if (!managed.awaitIdle(deadline)) {
+                    log.warn("Timed out waiting for subagent {} to finish", managed.spawned.key());
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                closeManagedAgent(managed);
+            }
         }
     }
 
@@ -1381,7 +1477,8 @@ public class AgentSpawnTool implements AutoCloseable {
             String userId,
             String prompt,
             SpawnedAgent spawned,
-            RuntimeContext parentCtx) {
+            RuntimeContext parentCtx,
+            Lease lease) {
         return Mono.deferContextual(
                         ctxView -> {
                             DefaultAgentManager manager = managerFor(parentCtx);
@@ -1406,6 +1503,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                 Runnable emitEnd =
                                         () -> {
                                             if (endEmitted.compareAndSet(false, true)) {
+                                                lease.prepareTerminalEvent();
                                                 parentEmitter.emit(
                                                         new AgentEndEvent(replyId)
                                                                 .withSource(sourcePath));
@@ -1546,16 +1644,25 @@ public class AgentSpawnTool implements AutoCloseable {
                                     .build();
                     return Mono.<ToolResultBlock>create(
                             sink -> {
+                                if (!lease.startExecution()) {
+                                    sink.error(
+                                            new CancellationException("Subagent call is closed"));
+                                    return;
+                                }
                                 Mono<Msg> inner =
-                                        execLocalSync(
-                                                        spawned.agent(),
-                                                        spawned.sessionId(),
-                                                        runtimeContext != null
-                                                                ? runtimeContext.getUserId()
-                                                                : null,
-                                                        task,
-                                                        spawned,
-                                                        invocationContext)
+                                        Mono.defer(
+                                                        () ->
+                                                                execLocalSync(
+                                                                        spawned.agent(),
+                                                                        spawned.sessionId(),
+                                                                        runtimeContext != null
+                                                                                ? runtimeContext
+                                                                                        .getUserId()
+                                                                                : null,
+                                                                        task,
+                                                                        spawned,
+                                                                        invocationContext,
+                                                                        lease))
                                                 .contextWrite(
                                                         c ->
                                                                 reactor.util.context.Context.of(
@@ -1578,19 +1685,24 @@ public class AgentSpawnTool implements AutoCloseable {
                                                                 interruptAgent(
                                                                         spawned.agent(),
                                                                         interruptContext);
-                                                                lease.close();
+                                                                lease.finishExecution();
                                                             }
                                                         });
 
                                 Disposable innerSub =
                                         inner.subscribe(
-                                                bridge::complete,
-                                                bridge::completeExceptionally,
-                                                () -> {
-                                                    if (!bridge.isDone()) {
-                                                        bridge.complete(null);
-                                                    }
-                                                });
+                                                msg ->
+                                                        lease.finishExecution(
+                                                                () -> bridge.complete(msg)),
+                                                error ->
+                                                        lease.finishExecution(
+                                                                () ->
+                                                                        bridge
+                                                                                .completeExceptionally(
+                                                                                        error)),
+                                                () ->
+                                                        lease.finishExecution(
+                                                                () -> bridge.complete(null)));
 
                                 // Race against timeout without cancelling the bridge.
                                 // thenApply(m -> m) creates a dependent future so orTimeout
@@ -1798,25 +1910,37 @@ public class AgentSpawnTool implements AutoCloseable {
                         entry.reusable());
         ManagedAgent candidate = new ManagedAgent(restored);
         ScopedRegistry registry = registryFor(runtimeContext);
+        if (registry == null) {
+            closeAgent(restored.agent());
+            return null;
+        }
         try {
-            ManagedAgent winner;
+            ManagedAgent winner = null;
+            boolean rejected;
+            boolean labelConflict = false;
             synchronized (registry) {
                 SpawnEntry currentEntry = parentState.getToolContext().getSpawnRegistry().get(key);
-                if (!entry.equals(currentEntry)) {
-                    closeAgent(restored.agent());
-                    return null;
-                }
-                winner = registry.agentsByKey.putIfAbsent(key, candidate);
-                if (winner == null && entry.label() != null) {
-                    String existing =
-                            registry.labelToKey.putIfAbsent(
-                                    entry.label().toLowerCase(Locale.ROOT), key);
-                    if (existing != null && !existing.equals(key)) {
-                        registry.agentsByKey.remove(key, candidate);
-                        closeManagedAgent(candidate);
-                        return null;
+                rejected = closed || !entry.equals(currentEntry);
+                if (!rejected) {
+                    winner = registry.agentsByKey.putIfAbsent(key, candidate);
+                    if (winner == null && entry.label() != null) {
+                        String existing =
+                                registry.labelToKey.putIfAbsent(
+                                        entry.label().toLowerCase(Locale.ROOT), key);
+                        labelConflict = existing != null && !existing.equals(key);
+                        if (labelConflict) {
+                            registry.agentsByKey.remove(key, candidate);
+                        }
                     }
                 }
+            }
+            if (rejected) {
+                closeAgent(restored.agent());
+                return null;
+            }
+            if (labelConflict) {
+                closeManagedAgent(candidate);
+                return null;
             }
             if (winner != null) {
                 closeAgent(restored.agent());
@@ -2405,6 +2529,9 @@ public class AgentSpawnTool implements AutoCloseable {
             Optional<SubagentDeclaration> declOpt) {
         return Mono.defer(
                 () -> {
+                    if (closed) {
+                        return Mono.just(ToolResultBlock.error("Agent spawn tool is closed."));
+                    }
                     Lease lease =
                             managed.tryAcquire(
                                     () -> releaseOneShot(managed, runtimeContext, parentState));
@@ -2457,6 +2584,10 @@ public class AgentSpawnTool implements AutoCloseable {
                                 spec =
                                         new TaskRunSpec.LocalTaskRunSpec(
                                                 () -> {
+                                                    if (!lease.startExecution()) {
+                                                        throw new CancellationException(
+                                                                "Subagent call is closed");
+                                                    }
                                                     try {
                                                         Msg reply =
                                                                 manager.invokeAgent(
@@ -2468,7 +2599,7 @@ public class AgentSpawnTool implements AutoCloseable {
                                                                         .block();
                                                         return textOf(reply);
                                                     } finally {
-                                                        lease.close();
+                                                        lease.finishExecution();
                                                     }
                                                 },
                                                 wakeOnCompletion);

@@ -137,11 +137,15 @@ public interface DistributedStore {
     }
 
     /**
-     * Creates a {@link TaskRepository} for distributed subagent background tasks.
+     * Provides a {@link TaskRepository} for distributed subagent background tasks.
      *
      * <p>Override this when the store supports hosted task persistence (e.g. control-plane
      * {@code /api/v1/dp/tasks/*}). The default returns {@code null}, which signals HarnessAgent to
      * fall back to a workspace-backed {@code WorkspaceTaskRepository}.
+     *
+     * <p>Harness borrows a non-null repository and does not shut it down when an agent closes. The
+     * store implementation or application must arrange cleanup of each returned instance after all
+     * borrowers stop using it, including when this method returns a new instance for each agent.
      *
      * @return a task repository, or {@code null} to use the workspace default
      */

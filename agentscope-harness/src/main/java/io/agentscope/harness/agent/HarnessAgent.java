@@ -235,6 +235,8 @@ public class HarnessAgent implements Agent, AutoCloseable {
     /** The subagent middleware (either SubagentsMiddleware or DynamicSubagentsMiddleware). */
     private final Object subagentMiddleware;
 
+    private final TaskRepository ownedTaskRepository;
+
     /**
      * Distributed storage store, retained so the lazily-created gateway can build a durable
      * {@link io.agentscope.harness.agent.gateway.SubagentRegistry} for cross-node exposed-subagent
@@ -264,6 +266,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
             SkillCurator skillCurator,
             SkillAuditLog skillAuditLog,
             Object subagentMiddleware,
+            TaskRepository ownedTaskRepository,
             DistributedStore distributedStore,
             WorkspacePathNormalizer pathNormalizer,
             Toolkit ownedMcpToolkit) {
@@ -285,6 +288,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
         this.skillCurator = skillCurator;
         this.skillAuditLog = skillAuditLog;
         this.subagentMiddleware = subagentMiddleware;
+        this.ownedTaskRepository = ownedTaskRepository;
         this.distributedStore = distributedStore;
         this.pathNormalizer = pathNormalizer;
     }
@@ -538,7 +542,9 @@ public class HarnessAgent implements Agent, AutoCloseable {
             io.agentscope.harness.agent.memory.MemoryBackgroundTasks.awaitQuiescence(
                     5, java.util.concurrent.TimeUnit.SECONDS);
             try {
-                shutdownTaskRepository();
+                if (ownedTaskRepository != null) {
+                    ownedTaskRepository.shutdown();
+                }
             } finally {
                 closeOwnedAgentSpawnTool();
             }
@@ -551,18 +557,6 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 ownedMcpToolkit.closeMcpClients();
                 delegate.close();
             }
-        }
-    }
-
-    private void shutdownTaskRepository() {
-        TaskRepository taskRepo = null;
-        if (subagentMiddleware instanceof SubagentsMiddleware sm) {
-            taskRepo = sm.getTaskRepository();
-        } else if (subagentMiddleware instanceof DynamicSubagentsMiddleware dsm) {
-            taskRepo = dsm.getTaskRepository();
-        }
-        if (taskRepo != null) {
-            taskRepo.shutdown();
         }
     }
 
@@ -630,8 +624,13 @@ public class HarnessAgent implements Agent, AutoCloseable {
     }
 
     /**
-     * Background subagent {@link TaskRepository} owned by the subagent middleware, or {@code null}
-     * when subagents are not configured.
+     * Returns the background subagent {@link TaskRepository} used by the subagent middleware, or
+     * {@code null} when subagents are not configured.
+     *
+     * <p>Obtaining this reference does not transfer ownership. A default repository created by this
+     * agent's builder is shut down when this agent closes, so this agent must outlive any borrowers.
+     * Agents with independent lifetimes should use an externally owned repository supplied through
+     * {@link Builder#taskRepository(TaskRepository)}.
      */
     public TaskRepository getTaskRepository() {
         if (subagentMiddleware instanceof SubagentsMiddleware sm) {
@@ -2434,7 +2433,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
             return this;
         }
 
-        /** Sets a custom {@link TaskRepository} for background subagent execution. */
+        /**
+         * Sets a caller-owned {@link TaskRepository} for background subagent execution. Closing
+         * this agent does not shut down the repository; its owner must shut it down after all
+         * borrowers have closed.
+         */
         public Builder taskRepository(TaskRepository taskRepository) {
             this.taskRepository = taskRepository;
             return this;
@@ -3238,16 +3241,25 @@ public class HarnessAgent implements Agent, AutoCloseable {
             }
 
             Object capturedSubagentMw = null;
+            TaskRepository ownedTaskRepo = null;
             boolean localSubagents =
                     !executionHostHandlesAsyncWork
                             && !leafSubagent
                             && !disableSubagents
                             && model != null;
             if (localSubagents) {
+                var taskRepo = HarnessAgentBuilderSupport.resolveTaskRepository(this, wsManager);
+                if (taskRepo.owned()) {
+                    ownedTaskRepo = taskRepo.repository();
+                }
                 if (filesystem != null && !disableDynamicSubagents) {
                     DynamicSubagentsMiddleware dynMw =
                             HarnessAgentBuilderSupport.buildDynamicSubagentsMiddleware(
-                                    this, wsManager, resolvedWorkspace, capturedSandboxFs);
+                                    this,
+                                    wsManager,
+                                    resolvedWorkspace,
+                                    capturedSandboxFs,
+                                    taskRepo.repository());
                     if (dynMw != null) {
                         if (messageBus != null) {
                             SubagentsMiddleware.wireMessageBus(
@@ -3262,7 +3274,11 @@ public class HarnessAgent implements Agent, AutoCloseable {
                 } else {
                     SubagentsMiddleware subagentsMw =
                             HarnessAgentBuilderSupport.buildSubagentsMiddleware(
-                                    this, wsManager, resolvedWorkspace, capturedSandboxFs);
+                                    this,
+                                    wsManager,
+                                    resolvedWorkspace,
+                                    capturedSandboxFs,
+                                    taskRepo.repository());
                     if (subagentsMw != null) {
                         if (messageBus != null) {
                             subagentsMw.wireMessageBus(messageBus, resolvedAgentId);
@@ -3592,6 +3608,7 @@ public class HarnessAgent implements Agent, AutoCloseable {
                     pendingSkillCurator,
                     pendingSkillAuditLog,
                     capturedSubagentMw,
+                    ownedTaskRepo,
                     distributedStore,
                     pathNormalizer,
                     agentToolkit);

@@ -241,9 +241,30 @@ agent_send label="pr-reviewer" message="顺便也看下 schema 变更"
 次性任务，传 `reusable=false`：任务完成、失败、取消，或超时提升为后台任务并进入终态后，
 Harness 会关闭子 agent，并删除它的 `agent_key`、label 和持久化 spawn entry。
 
+取消本地任务的结果 Future 并不代表调用已停止。正常运行时，Harness 会保持子 agent 打开，直到该调用
+退出；父 agent 关闭采用下述有界等待。
+
 `reusable=false` 必须携带 `task`，且不能与 `label`、`persistSession` 或 `expose_to_user`
 组合；这些选项都意味着后续寻址或复用。对于没有正在执行工作的可复用实例，不再需要时
 调用 `agent_release`。有任务在执行时，释放会被拒绝。
+
+父 agent 自有的 spawn 工具关闭时，会停止接受工作，最多等待 60 秒让本工具已接受的调用退出，
+然后关闭子 agent。只有 builder 默认创建的任务仓库才会随父 agent 关闭。通过 `taskRepository(...)`
+或非空的 `DistributedStore.taskRepository()` 注入的仓库由调用方持有关闭权：应先关闭所有借用它的
+agent，再关闭共享仓库。若 store 没有提供任务仓库，每个父 agent 仍会创建并关闭各自的默认仓库。
+如果自定义 store 为每个 agent 返回新的仓库实例，store 实现或应用仍需安排回收每个返回的实例。
+
+通过 `A.getTaskRepository()` 取得 A 的默认仓库并注入 B，不会转移关闭权或延长仓库的生命周期。
+A 关闭时仍会关闭该仓库，因此 A 的生命周期必须覆盖 B。如果两个 agent 需要独立关闭，应由应用层
+创建和管理共享仓库，再注入两个 agent。Harness 不会自动转移关闭权，也不会对借用方进行引用计数。
+
+60 秒只是 spawn 工具等待调用退出的预算，并非父 agent 整个关闭过程的总时限。仓库关闭本身还可能
+有独立的等待阶段，与这一预算累加。等待预算耗尽后，工具仍会关闭子 agent，不保证未结束的调用
+能够完成。
+
+Harness 目前没有定义自定义任务仓库重复执行同一个 `LocalTaskRunSpec` Supplier 的重试契约。
+`reusable=true` 保留的是供后续调用的子 agent 实例，不代表已结束调用的执行租约可以复用。
+调用方或执行宿主应在核实先前副作用后，决定续接还是发起新的执行尝试。
 
 ## 持久会话
 

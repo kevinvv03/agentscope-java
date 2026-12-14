@@ -242,10 +242,38 @@ closes. Use `reusable=false` for a one-shot task: after the task completes, fail
 or is promoted to a background task and reaches a terminal state, Harness closes the subagent and
 removes its `agent_key`, label, and persisted spawn entry.
 
+Cancellation of a local task's result future does not by itself stop the invocation. During normal
+operation, Harness keeps the child open until that invocation exits; parent shutdown uses the
+bounded wait described below.
+
 `reusable=false` requires a task and cannot be combined with `label`, `persistSession`, or
 `expose_to_user`; those options all imply later addressing or reuse. For a reusable instance with
 no active work, call `agent_release` when it is no longer needed. Release is rejected while work
 is in flight.
+
+When the parent's owned spawn tool closes, it stops accepting work and waits up to 60 seconds for
+that tool's accepted calls before closing its children. The parent shuts down a task repository only
+when the builder created the default repository. Repositories supplied through `taskRepository(...)`
+or a non-null `DistributedStore.taskRepository()` remain caller-owned: close all borrowing agents
+before shutting down the shared repository. A store without a task repository still uses a separate,
+owned default repository for each parent.
+If a custom store returns a new repository for each agent, the store implementation or application
+must still arrange cleanup of every returned instance.
+
+Borrowing A's default repository through `A.getTaskRepository()` and injecting it into B does not
+transfer ownership or extend the repository's lifetime. A still shuts it down when A closes, so A
+must outlive B. If the agents need independent lifetimes, create and manage the shared repository
+at the application level and inject it into both agents. Harness does not automatically transfer
+ownership or count borrowers.
+
+The 60-second budget applies to the spawn tool's drain, not the entire parent close operation.
+Repository shutdown can have its own waiting period in addition to that budget. After the drain
+budget expires, the tool closes its children without guaranteeing that unfinished calls complete.
+
+Harness does not currently define a retry contract for repeated execution of the same
+`LocalTaskRunSpec` supplier by a custom task repository. `reusable=true` retains the subagent for
+later calls; it does not make a completed call's execution lease reusable. The caller or execution
+host should decide whether to resume or start another attempt after checking earlier side effects.
 
 ## Persistent sessions
 

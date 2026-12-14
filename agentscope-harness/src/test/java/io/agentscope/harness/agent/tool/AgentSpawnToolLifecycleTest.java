@@ -18,6 +18,7 @@ package io.agentscope.harness.agent.tool;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyList;
@@ -28,13 +29,25 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.mockito.Mockito.withSettings;
 
+import io.agentscope.core.ReActAgent;
 import io.agentscope.core.agent.Agent;
 import io.agentscope.core.agent.RuntimeContext;
+import io.agentscope.core.event.AgentEndEvent;
+import io.agentscope.core.event.AgentEvent;
+import io.agentscope.core.event.AgentEventEmitter;
+import io.agentscope.core.event.AgentStartEvent;
+import io.agentscope.core.event.ToolResultTextDeltaEvent;
 import io.agentscope.core.message.Msg;
 import io.agentscope.core.message.MsgRole;
 import io.agentscope.core.message.TextBlock;
 import io.agentscope.core.message.ToolResultBlock;
+import io.agentscope.core.message.ToolUseBlock;
+import io.agentscope.core.model.ChatResponse;
+import io.agentscope.core.model.Model;
 import io.agentscope.core.state.AgentState;
+import io.agentscope.core.state.InMemoryAgentStateStore;
+import io.agentscope.core.tool.Toolkit;
+import io.agentscope.core.util.JsonUtils;
 import io.agentscope.harness.agent.gateway.SubagentGatewayBridge;
 import io.agentscope.harness.agent.middleware.SubagentEntry;
 import io.agentscope.harness.agent.subagent.DefaultAgentManager;
@@ -43,12 +56,14 @@ import io.agentscope.harness.agent.subagent.task.BackgroundTask;
 import io.agentscope.harness.agent.subagent.task.TaskRepository;
 import io.agentscope.harness.agent.subagent.task.TaskRunSpec;
 import io.agentscope.harness.agent.subagent.task.TaskStatus;
+import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -57,9 +72,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
+import reactor.core.Disposable;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 class AgentSpawnToolLifecycleTest {
@@ -870,6 +892,650 @@ class AgentSpawnToolLifecycleTest {
 
         verify(bridge, times(1)).revokeBySessionId(session);
         assertEquals(1, closed.get());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,0",
+        "false,true,0",
+        "true,false,0",
+        "true,true,0",
+        "false,true,1",
+        "true,true,1"
+    })
+    @Timeout(20)
+    void closeWaitsForOwnRunningCallEvenAfterFutureCancellation(
+            boolean cancel, boolean reusable, int timeoutSeconds) throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CompletableFuture<Msg> completion = new CompletableFuture<>();
+        AtomicInteger closed = new AtomicInteger();
+        DefaultAgentManager manager =
+                manager(
+                        rc ->
+                                closeableAgent(
+                                        "worker",
+                                        closed,
+                                        Mono.defer(
+                                                () -> {
+                                                    entered.countDown();
+                                                    return Mono.fromFuture(completion);
+                                                })),
+                        false);
+        ExecutorService closer =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>());
+        try (StartingTaskRepository repository = new StartingTaskRepository()) {
+            AgentSpawnTool tool = new AgentSpawnTool(manager, repository, 0);
+            RuntimeContext context = context("owner", "closing-parent");
+            String spawn =
+                    textOf(
+                            tool.agentSpawn(
+                                            context,
+                                            context.getAgentState(),
+                                            "worker",
+                                            "work",
+                                            reusable,
+                                            null,
+                                            timeoutSeconds,
+                                            null)
+                                    .block(BLOCK_TIMEOUT));
+            if (timeoutSeconds > 0) {
+                assertTrue(spawn.contains("status: timeout_promoted"));
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            BackgroundTask task =
+                    repository.getTask(
+                            context, context.getSessionId(), valueAfter(spawn, "task_id: "));
+            if (cancel) {
+                assertTrue(
+                        repository.cancelTask(context, context.getSessionId(), task.getTaskId()));
+                assertEquals(TaskStatus.CANCELLED, task.getTaskStatus());
+                assertEquals(0, closed.get(), "Future cancellation must not close a running child");
+            }
+            Future<?> closing = closer.submit(tool::close);
+            awaitClosing(tool);
+            assertThrows(TimeoutException.class, () -> closing.get(100, TimeUnit.MILLISECONDS));
+            assertEquals(0, closed.get());
+            completion.complete(reply("finished"));
+            closing.get(5, TimeUnit.SECONDS);
+            assertEquals(1, closed.get());
+            if (!cancel) {
+                repository.awaitTerminal();
+                assertEquals("finished", task.getResult());
+            }
+            assertEquals(
+                    cancel ? TaskStatus.CANCELLED : TaskStatus.COMPLETED, task.getTaskStatus());
+            tool.close();
+            assertEquals(1, closed.get());
+        } finally {
+            completion.complete(reply("cleanup"));
+            closer.shutdownNow();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,success",
+        "false,true,success",
+        "true,false,success",
+        "true,true,success",
+        "false,false,empty",
+        "false,true,empty",
+        "true,false,empty",
+        "true,true,empty",
+        "false,false,error",
+        "false,true,error",
+        "true,false,error",
+        "true,true,error"
+    })
+    @Timeout(20)
+    void endEventConsumerCanCloseToolWithoutChangingSyncResult(
+            boolean forceSync, boolean reusable, String outcome) throws Exception {
+        CompletableFuture<Msg> completion = new CompletableFuture<>();
+        AtomicInteger closed = new AtomicInteger();
+        Agent child = closeableAgent("worker", closed, Mono.fromFuture(completion));
+        RuntimeContext context =
+                RuntimeContext.builder(context("owner", "end-close-parent"))
+                        .put(AgentSpawnTool.CTX_FORCE_SYNC, forceSync)
+                        .build();
+        ExecutorService finisher =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>());
+        try (StartingTaskRepository repository = new StartingTaskRepository()) {
+            AgentSpawnTool tool = new AgentSpawnTool(manager(rc -> child, false), repository, 0);
+            List<AgentEvent> events = new CopyOnWriteArrayList<>();
+            AgentEventEmitter emitter =
+                    event -> {
+                        events.add(event);
+                        if (event instanceof AgentEndEvent) {
+                            tool.close();
+                        }
+                    };
+            try {
+                CompletableFuture<ToolResultBlock> result =
+                        tool.agentSpawn(
+                                        context,
+                                        context.getAgentState(),
+                                        "worker",
+                                        "work",
+                                        reusable,
+                                        null,
+                                        1,
+                                        null)
+                                .contextWrite(c -> c.put(AgentEventEmitter.CONTEXT_KEY, emitter))
+                                .toFuture();
+                Future<?> finishing =
+                        finisher.submit(
+                                () -> {
+                                    if ("error".equals(outcome)) {
+                                        completion.completeExceptionally(
+                                                new IllegalStateException("failed"));
+                                    } else {
+                                        completion.complete(
+                                                "empty".equals(outcome) ? null : reply("finished"));
+                                    }
+                                });
+                ToolResultBlock terminal = result.get(5, TimeUnit.SECONDS);
+                String output = textOf(terminal);
+                assertEquals(
+                        "error".equals(outcome) ? "error" : "ok", valueAfter(output, "status: "));
+                assertEquals(
+                        "error".equals(outcome)
+                                ? io.agentscope.core.message.ToolResultState.ERROR
+                                : io.agentscope.core.message.ToolResultState.SUCCESS,
+                        terminal.getState());
+                assertTrue(
+                        output.contains(
+                                "error".equals(outcome)
+                                        ? "error: failed"
+                                        : ("empty".equals(outcome)
+                                                ? "reply:\n"
+                                                : "reply:\nfinished")));
+                finishing.get(5, TimeUnit.SECONDS);
+                assertPairedEvents(events);
+                assertEquals(1, closed.get());
+                assertEquals(
+                        reusable ? 1 : 0,
+                        context.getAgentState().getToolContext().getSpawnRegistry().size());
+                assertTrue(repository.listTasks(context, context.getSessionId(), null).isEmpty());
+            } finally {
+                finisher.shutdownNow();
+                completion.complete(reply("cleanup"));
+                assertTrue(finisher.awaitTermination(5, TimeUnit.SECONDS));
+                tool.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(20)
+    void cancelledEndEventConsumerCanCloseTool(boolean reusable) throws Exception {
+        CompletableFuture<Msg> completion = new CompletableFuture<>();
+        AtomicInteger closed = new AtomicInteger();
+        Agent child = closeableAgent("worker", closed, Mono.fromFuture(completion));
+        RuntimeContext context = context("owner", "cancel-end-close-parent");
+        ExecutorService canceller =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>());
+        try (StartingTaskRepository repository = new StartingTaskRepository()) {
+            AgentSpawnTool tool = new AgentSpawnTool(manager(rc -> child, false), repository, 0);
+            List<AgentEvent> events = new CopyOnWriteArrayList<>();
+            AgentEventEmitter emitter =
+                    event -> {
+                        events.add(event);
+                        if (event instanceof AgentEndEvent) {
+                            tool.close();
+                        }
+                    };
+            Disposable subscription =
+                    tool.agentSpawn(
+                                    context,
+                                    context.getAgentState(),
+                                    "worker",
+                                    "work",
+                                    reusable,
+                                    null,
+                                    30,
+                                    null)
+                            .contextWrite(c -> c.put(AgentEventEmitter.CONTEXT_KEY, emitter))
+                            .subscribe();
+            try {
+                canceller.submit(subscription::dispose).get(5, TimeUnit.SECONDS);
+                assertTrue(completion.isCancelled());
+                assertPairedEvents(events);
+                assertEquals(1, closed.get());
+                assertEquals(
+                        reusable ? 1 : 0,
+                        context.getAgentState().getToolContext().getSpawnRegistry().size());
+                assertTrue(repository.listTasks(context, context.getSessionId(), null).isEmpty());
+            } finally {
+                canceller.shutdownNow();
+                assertTrue(canceller.awaitTermination(5, TimeUnit.SECONDS));
+                subscription.dispose();
+                tool.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(20)
+    void parentStreamEndConsumerCanCloseTool(boolean forceSync) throws Exception {
+        CompletableFuture<Msg> completion = new CompletableFuture<>();
+        CountDownLatch childStarted = new CountDownLatch(1);
+        AtomicInteger closed = new AtomicInteger();
+        Agent child =
+                closeableAgent(
+                        "worker",
+                        closed,
+                        Mono.fromFuture(completion)
+                                .doOnSubscribe(ignored -> childStarted.countDown()));
+        Map<String, Object> input =
+                Map.of(
+                        "agent_id",
+                        "worker",
+                        "task",
+                        "work",
+                        "reusable",
+                        true,
+                        "timeout_seconds",
+                        1);
+        ToolUseBlock toolCall =
+                ToolUseBlock.builder()
+                        .id("spawn-call")
+                        .name("agent_spawn")
+                        .input(input)
+                        .content(JsonUtils.getJsonCodec().toJson(input))
+                        .build();
+        Model model = mock(Model.class);
+        when(model.getModelName()).thenReturn("local-model");
+        when(model.stream(anyList(), any(), any()))
+                .thenReturn(
+                        Flux.just(
+                                new ChatResponse(
+                                        "first", List.of(toolCall), null, Map.of(), "tool_use")))
+                .thenReturn(
+                        Flux.just(
+                                new ChatResponse(
+                                        "last",
+                                        List.of(
+                                                TextBlock.builder()
+                                                        .text("parent finished")
+                                                        .build()),
+                                        null,
+                                        Map.of(),
+                                        "stop")));
+        RuntimeContext context =
+                RuntimeContext.builder(context("owner", "stream-end-close-parent"))
+                        .put(AgentSpawnTool.CTX_FORCE_SYNC, forceSync)
+                        .build();
+        ExecutorService finisher =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>());
+        try (StartingTaskRepository repository = new StartingTaskRepository()) {
+            AgentSpawnTool tool = new AgentSpawnTool(manager(rc -> child, false), repository, 0);
+            Toolkit toolkit = new Toolkit();
+            toolkit.registerTool(tool);
+            try (ReActAgent parent =
+                    ReActAgent.builder()
+                            .name("parent")
+                            .model(model)
+                            .toolkit(toolkit)
+                            .stateStore(new InMemoryAgentStateStore())
+                            .build()) {
+                CompletableFuture<List<AgentEvent>> result =
+                        parent.streamEvents(List.of(reply("work")), context)
+                                .doOnNext(
+                                        event -> {
+                                            if (event instanceof AgentEndEvent
+                                                    && event.getSource() != null) {
+                                                tool.close();
+                                            }
+                                        })
+                                .collectList()
+                                .toFuture();
+                assertTrue(childStarted.await(5, TimeUnit.SECONDS));
+                Future<?> finishing = finisher.submit(() -> completion.complete(reply("finished")));
+                List<AgentEvent> events = result.get(5, TimeUnit.SECONDS);
+                finishing.get(5, TimeUnit.SECONDS);
+                List<AgentEvent> childEvents =
+                        events.stream().filter(event -> event.getSource() != null).toList();
+                assertPairedEvents(childEvents);
+                String toolOutput =
+                        events.stream()
+                                .filter(ToolResultTextDeltaEvent.class::isInstance)
+                                .map(ToolResultTextDeltaEvent.class::cast)
+                                .map(ToolResultTextDeltaEvent::getDelta)
+                                .collect(java.util.stream.Collectors.joining());
+                assertEquals("ok", valueAfter(toolOutput, "status: "));
+                assertTrue(toolOutput.contains("reply:\nfinished"));
+                assertTrue(
+                        events.indexOf(childEvents.get(1))
+                                < events.indexOf(
+                                        events.stream()
+                                                .filter(ToolResultTextDeltaEvent.class::isInstance)
+                                                .findFirst()
+                                                .orElseThrow()));
+                assertEquals(1, closed.get());
+                assertTrue(repository.listTasks(context, context.getSessionId(), null).isEmpty());
+            } finally {
+                finisher.shutdownNow();
+                completion.complete(reply("cleanup"));
+                assertTrue(finisher.awaitTermination(5, TimeUnit.SECONDS));
+                tool.close();
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"success", "empty", "error"})
+    void endEventConsumerFailurePreservesErrorAndOneShotCleanup(String outcome) {
+        Mono<Msg> response =
+                "error".equals(outcome)
+                        ? Mono.error(new IllegalStateException("child failed"))
+                        : ("empty".equals(outcome) ? Mono.empty() : Mono.just(reply("finished")));
+        AtomicInteger closed = new AtomicInteger();
+        Agent child = closeableAgent("worker", closed, response);
+        RuntimeContext context = context("owner", "end-error-parent");
+        try (StartingTaskRepository repository = new StartingTaskRepository()) {
+            AgentSpawnTool tool = new AgentSpawnTool(manager(rc -> child, false), repository, 0);
+            List<AgentEvent> events = new CopyOnWriteArrayList<>();
+            AgentEventEmitter emitter =
+                    event -> {
+                        events.add(event);
+                        if (event instanceof AgentEndEvent) {
+                            throw new IllegalStateException("end callback failed");
+                        }
+                    };
+            try {
+                ToolResultBlock terminal =
+                        tool.agentSpawn(
+                                        context,
+                                        context.getAgentState(),
+                                        "worker",
+                                        "work",
+                                        false,
+                                        null,
+                                        1,
+                                        null)
+                                .contextWrite(c -> c.put(AgentEventEmitter.CONTEXT_KEY, emitter))
+                                .block(BLOCK_TIMEOUT);
+                assertEquals("error", valueAfter(textOf(terminal), "status: "));
+                assertEquals(io.agentscope.core.message.ToolResultState.ERROR, terminal.getState());
+                assertEquals("end callback failed", valueAfter(textOf(terminal), "error: "));
+                assertPairedEvents(events);
+                assertEquals(1, closed.get());
+                assertTrue(context.getAgentState().getToolContext().getSpawnRegistry().isEmpty());
+                assertTrue(repository.listTasks(context, context.getSessionId(), null).isEmpty());
+            } finally {
+                tool.close();
+            }
+        }
+    }
+
+    private static void assertPairedEvents(List<AgentEvent> events) {
+        assertEquals(2, events.size());
+        assertTrue(events.get(0) instanceof AgentStartEvent);
+        assertTrue(events.get(1) instanceof AgentEndEvent);
+        assertEquals(
+                ((AgentStartEvent) events.get(0)).getReplyId(),
+                ((AgentEndEvent) events.get(1)).getReplyId());
+        assertEquals(events.get(0).getSource(), events.get(1).getSource());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false,false,success",
+        "true,false,success",
+        "false,false,error",
+        "true,false,error",
+        "false,false,empty",
+        "true,false,empty",
+        "false,true,success",
+        "true,true,success",
+        "false,true,error",
+        "true,true,error",
+        "false,true,empty",
+        "true,true,empty"
+    })
+    @Timeout(20)
+    void slowOneShotCloseDoesNotTurnCompletedCallIntoTimeout(
+            boolean forceSync, boolean streaming, String outcome) throws Exception {
+        CompletableFuture<Msg> completion = new CompletableFuture<>();
+        CountDownLatch closing = new CountDownLatch(1);
+        CountDownLatch releaseClose = new CountDownLatch(1);
+        AtomicInteger closed = new AtomicInteger();
+        Agent child = closeableAgent("worker", closed, Mono.fromFuture(completion));
+        doAnswer(
+                        invocation -> {
+                            closed.incrementAndGet();
+                            closing.countDown();
+                            assertTrue(releaseClose.await(10, TimeUnit.SECONDS));
+                            return null;
+                        })
+                .when((AutoCloseable) child)
+                .close();
+        RuntimeContext initial = context("owner", "slow-close-parent");
+        RuntimeContext context =
+                RuntimeContext.builder(initial)
+                        .put(AgentSpawnTool.CTX_FORCE_SYNC, forceSync)
+                        .build();
+        ExecutorService finisher =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>());
+        try (StartingTaskRepository repository = new StartingTaskRepository()) {
+            AgentSpawnTool tool = new AgentSpawnTool(manager(rc -> child, false), repository, 0);
+            try {
+                CompletableFuture<ToolResultBlock> result =
+                        tool.agentSpawn(
+                                        context,
+                                        context.getAgentState(),
+                                        "worker",
+                                        "work",
+                                        false,
+                                        null,
+                                        1,
+                                        null)
+                                .contextWrite(
+                                        c ->
+                                                streaming
+                                                        ? c.put(
+                                                                AgentEventEmitter.CONTEXT_KEY,
+                                                                (AgentEventEmitter) event -> {})
+                                                        : c)
+                                .toFuture();
+                Future<?> finishing =
+                        finisher.submit(
+                                () -> {
+                                    if ("error".equals(outcome)) {
+                                        completion.completeExceptionally(
+                                                new IllegalStateException("failed"));
+                                    } else {
+                                        completion.complete(
+                                                "empty".equals(outcome) ? null : reply("finished"));
+                                    }
+                                });
+                assertTrue(closing.await(5, TimeUnit.SECONDS));
+
+                ToolResultBlock terminal = result.get(5, TimeUnit.SECONDS);
+                String output = textOf(terminal);
+                assertEquals(
+                        "error".equals(outcome) ? "error" : "ok", valueAfter(output, "status: "));
+                assertEquals(
+                        "error".equals(outcome)
+                                ? io.agentscope.core.message.ToolResultState.ERROR
+                                : io.agentscope.core.message.ToolResultState.SUCCESS,
+                        terminal.getState());
+                if ("error".equals(outcome)) {
+                    assertTrue(output.contains("error: failed"));
+                } else {
+                    assertTrue(output.contains("reply:\n"));
+                    if ("success".equals(outcome)) {
+                        assertTrue(output.contains("reply:\nfinished"));
+                    }
+                }
+                assertTrue(repository.listTasks(context, context.getSessionId(), null).isEmpty());
+
+                releaseClose.countDown();
+                finishing.get(5, TimeUnit.SECONDS);
+                assertEquals(1, closed.get());
+                assertTrue(context.getAgentState().getToolContext().getSpawnRegistry().isEmpty());
+            } finally {
+                releaseClose.countDown();
+                tool.close();
+            }
+        } finally {
+            releaseClose.countDown();
+            completion.complete(reply("cleanup"));
+            finisher.shutdownNow();
+        }
+    }
+
+    @Test
+    void cancelledQueuedSupplierCannotInvokeClosedChild() {
+        AtomicInteger closed = new AtomicInteger();
+        AtomicInteger invoked = new AtomicInteger();
+        TaskRepository repository = mock(TaskRepository.class);
+        AtomicReference<TaskRunSpec.LocalTaskRunSpec> submitted = new AtomicReference<>();
+        CompletableFuture<String> future = new CompletableFuture<>();
+        when(repository.putTask(any(), any(), any(), any(), any()))
+                .thenAnswer(
+                        invocation -> {
+                            submitted.set(invocation.getArgument(4));
+                            return new BackgroundTask(invocation.getArgument(1), "worker", future);
+                        });
+        DefaultAgentManager manager =
+                manager(
+                        rc ->
+                                closeableAgent(
+                                        "worker",
+                                        closed,
+                                        Mono.defer(
+                                                () -> {
+                                                    invoked.incrementAndGet();
+                                                    return Mono.just(reply("unexpected"));
+                                                })),
+                        false);
+        AgentSpawnTool tool = new AgentSpawnTool(manager, repository, 0);
+        RuntimeContext context = context("owner", "queued-parent");
+        tool.agentSpawn(context, context.getAgentState(), "worker", "work", true, null, 0, null)
+                .block(BLOCK_TIMEOUT);
+        assertTrue(future.cancel(true));
+        tool.close();
+        assertEquals(1, closed.get());
+        assertThrows(CancellationException.class, () -> submitted.get().execution().get());
+        assertEquals(0, invoked.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(20)
+    void closeRejectsCandidatePublishedAfterFactoryReturns(boolean restoring) throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger closed = new AtomicInteger();
+        AtomicInteger invoked = new AtomicInteger();
+        DefaultAgentManager manager =
+                manager(
+                        rc -> {
+                            entered.countDown();
+                            try {
+                                assertTrue(release.await(10, TimeUnit.SECONDS));
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new IllegalStateException(e);
+                            }
+                            return closeableAgent(
+                                    "worker",
+                                    closed,
+                                    Mono.defer(
+                                            () -> {
+                                                invoked.incrementAndGet();
+                                                return Mono.just(reply("unexpected"));
+                                            }));
+                        },
+                        false);
+        RuntimeContext context = context("owner", "factory-parent");
+        AgentState state = context.getAgentState();
+        String key = "agent:worker:restored";
+        if (restoring) {
+            state.getToolContext()
+                    .putSpawnEntry(
+                            key,
+                            new io.agentscope.core.state.ToolContextState.SpawnEntry(
+                                    key, "worker", "child-session", null, 1, true));
+        }
+        AgentSpawnTool tool = new AgentSpawnTool(manager, new StartingTaskRepository(), 0);
+        ExecutorService caller =
+                new java.util.concurrent.ThreadPoolExecutor(
+                        1,
+                        1,
+                        0,
+                        TimeUnit.MILLISECONDS,
+                        new java.util.concurrent.LinkedBlockingQueue<>());
+        try {
+            Future<ToolResultBlock> spawning =
+                    caller.submit(
+                            () ->
+                                    restoring
+                                            ? tool.agentSend(
+                                                            context,
+                                                            state,
+                                                            key,
+                                                            null,
+                                                            "continue",
+                                                            1)
+                                                    .block(BLOCK_TIMEOUT)
+                                            : tool.agentSpawn(
+                                                            context, state, "worker", null, true,
+                                                            null, 1, null)
+                                                    .block(BLOCK_TIMEOUT));
+            assertTrue(entered.await(5, TimeUnit.SECONDS));
+            tool.close();
+            release.countDown();
+            assertEquals(
+                    io.agentscope.core.message.ToolResultState.ERROR,
+                    spawning.get(5, TimeUnit.SECONDS).getState());
+            assertEquals(1, closed.get());
+            assertEquals(0, invoked.get());
+            tool.close();
+            assertEquals(1, closed.get());
+            assertTrue(restoring || state.getToolContext().getSpawnRegistry().isEmpty());
+        } finally {
+            release.countDown();
+            caller.shutdownNow();
+        }
+    }
+
+    private static void awaitClosing(AgentSpawnTool tool) throws Exception {
+        Field closed = AgentSpawnTool.class.getDeclaredField("closed");
+        closed.setAccessible(true);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!closed.getBoolean(tool) && System.nanoTime() < deadline) {
+            Thread.onSpinWait();
+        }
+        assertTrue(closed.getBoolean(tool));
     }
 
     private static DefaultAgentManager manager(
